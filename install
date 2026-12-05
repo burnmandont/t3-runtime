@@ -514,8 +514,59 @@ function shellSingleQuote(value) {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+// The runtime archive carries no Node. A version manager or package upgrade removes the Node this
+// installer ran on, so the wrapper falls back to whichever `node` is on PATH. `sovereign uninstall`
+// recognizes this text (`INSTALLER_WRAPPER` in apps/server/src/cloud/pinnedRuntime.ts).
 export function renderCliWrapper(baseDir, nodePath) {
-  return `#!/bin/sh\nexport SOVEREIGN_HOME=${shellSingleQuote(baseDir)}\nexec ${shellSingleQuote(nodePath)} "$SOVEREIGN_HOME/runtime/cli-launcher.mjs" "$@"\n`;
+  return `#!/bin/sh\nexport SOVEREIGN_HOME=${shellSingleQuote(baseDir)}\nnode=${shellSingleQuote(nodePath)}\n[ -x "$node" ] || node=node\nexec "$node" "$SOVEREIGN_HOME/runtime/cli-launcher.mjs" "$@"\n`;
+}
+
+const CLI_WRAPPER =
+  /^#!\/bin\/sh\nexport (SOVEREIGN_HOME|T3CODE_HOME)='((?:[^']|'\\'')*)'\n(?:node='(?:[^']|'\\'')*'\n\[ -x "\$node" \] \|\| node=node\n)?exec (?:'(?:[^']|'\\'')*'|"\$node") "\$\1\/runtime\/cli-launcher\.mjs" "\$@"\n$/u;
+
+/** The home a wrapper exactly as this installer writes it (now or in older releases) starts. */
+export function cliWrapperHome(contents) {
+  return CLI_WRAPPER.exec(contents)?.[2]?.replaceAll(`'\\''`, "'");
+}
+
+async function isOwnCliWrapper(filePath, baseDir) {
+  const info = await NodeFSP.lstat(filePath);
+  if (!info.isFile() || info.size > 4096) return false;
+  const home = cliWrapperHome(await NodeFSP.readFile(filePath, "utf8"));
+  if (home === undefined) return false;
+  const real = (directory) => NodeFSP.realpath(directory).catch(() => NodePath.resolve(directory));
+  return (await real(home)) === (await real(baseDir));
+}
+
+// One rename, so a link at `filePath` is replaced instead of its target being overwritten.
+async function replaceExecutable(filePath, contents) {
+  const temporary = NodePath.join(
+    NodePath.dirname(filePath),
+    `.${NodePath.basename(filePath)}.${process.pid}.${NodeCrypto.randomUUID()}`,
+  );
+  try {
+    await NodeFSP.writeFile(temporary, contents, { mode: 0o700, flag: "wx" });
+    await NodeFSP.rename(temporary, filePath);
+  } finally {
+    await NodeFSP.rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Writes `sovereign`, and the `t3` alias unless something else already has that name: upstream
+ * T3 Code installs its own `t3` in the same directory.
+ */
+export async function installCliWrappers(binDir, baseDir, nodePath = process.execPath) {
+  await NodeFSP.mkdir(binDir, { recursive: true });
+  const wrapper = renderCliWrapper(baseDir, nodePath);
+  await replaceExecutable(NodePath.join(binDir, "sovereign"), wrapper);
+  const alias = NodePath.join(binDir, "t3");
+  const free = await isOwnCliWrapper(alias, baseDir).catch((cause) => {
+    if (cause?.code === "ENOENT") return true;
+    throw cause;
+  });
+  if (free) await replaceExecutable(alias, wrapper);
+  return { alias, aliasWritten: free };
 }
 
 async function configureInstallation(baseDir, version) {
@@ -571,13 +622,15 @@ process.exit(child.status ?? 1);
   });
 
   const binDir = NodePath.join(NodeOS.homedir(), ".local", "bin");
-  await NodeFSP.mkdir(binDir, { recursive: true });
-  const wrapper = renderCliWrapper(baseDir, process.execPath);
-  await NodeFSP.writeFile(NodePath.join(binDir, "sovereign"), wrapper, { mode: 0o700 });
   // Retain the old entry point as an update-in-place and rollback alias. Both
   // wrappers execute the same signed runtime, whose displayed command is
   // Sovereign.
-  await NodeFSP.writeFile(NodePath.join(binDir, "t3"), wrapper, { mode: 0o700 });
+  const { alias, aliasWritten } = await installCliWrappers(binDir, baseDir);
+  if (!aliasWritten) {
+    process.stdout.write(
+      `Left ${alias} as it is: it is not this Sovereign home's launcher. Use the sovereign command.\n`,
+    );
+  }
   return binDir;
 }
 
