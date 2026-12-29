@@ -748,6 +748,71 @@ export function resolveInstallerHome(env = process.env, homeDirectory = NodeOS.h
   return hasLegacy ? legacy : current;
 }
 
+export function recoveryComplete(previous, state, runtime, version) {
+  const update = state.update;
+  if (!update || update.id === previous.update?.id) return false;
+  if (update.fromVersion !== previous.activeVersion || update.targetVersion !== version) {
+    throw new Error("Another service update was detected. Check Sovereign service status.");
+  }
+  if (update.status === "failed" || update.status === "rolled-back") {
+    throw new Error(
+      `Recovery ${update.status} (${update.reason ?? "see service logs"}). Check Sovereign service status.`,
+    );
+  }
+  if (
+    update.status !== "committed" ||
+    state.activeVersion !== version ||
+    runtime?.serverVersion !== version ||
+    !Number.isSafeInteger(runtime.pid) ||
+    runtime.pid <= 0
+  )
+    return false;
+  try {
+    process.kill(runtime.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function recoverService(baseDir, version) {
+  if (!process.env.SOVEREIGN_HOME?.trim())
+    throw new Error("Set SOVEREIGN_HOME to the existing service home for recovery.");
+  const statePath = NodePath.join(baseDir, "runtime", "service-state.json");
+  const readState = async () => JSON.parse(await NodeFSP.readFile(statePath, "utf8"));
+  const previous = await readState();
+  if (
+    !previous.activeVersion ||
+    previous.activeVersion === version ||
+    previous.update?.status === "pending"
+  ) {
+    throw new Error("Recovery needs a different installed version with no pending update.");
+  }
+  const entryPath = await installRuntime(baseDir, version, {});
+  runRequestedCommand(
+    entryPath,
+    baseDir,
+    ["service", "install", "--recover", "--base-dir", baseDir],
+    {},
+  );
+  const runtimePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+  const deadline = Date.now() + 300_000;
+  while (Date.now() < deadline) {
+    const state = await readState();
+    const runtime = await NodeFSP.readFile(runtimePath, "utf8")
+      .then(JSON.parse)
+      .catch(() => undefined);
+    if (recoveryComplete(previous, state, runtime, version)) {
+      process.stdout.write(`Verified Sovereign ${version} is running. You can reconnect.\n`);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error(
+    "Recovery has not been verified. Check service status and logs before reconnecting or retrying.",
+  );
+}
+
 async function main() {
   resolveRuntimeTarget();
   const [major, minor] = process.versions.node.split(".").map(Number);
@@ -763,6 +828,10 @@ async function main() {
   const { command, requestedVersion } = parseArguments(process.argv.slice(2));
   const version = await resolveVersion(requestedVersion);
   const baseDir = resolveInstallerHome();
+  if (command[0] === "recover") {
+    if (command.length !== 1) throw new Error("Usage: recover [--version VERSION]");
+    return recoverService(baseDir, version);
+  }
   const runtimeEnv = await configureRuntimeSettings(baseDir, command);
   const entryPath = await installRuntime(baseDir, version, runtimeEnv);
   if (command[0] === "serve") {
